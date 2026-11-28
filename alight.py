@@ -26,10 +26,11 @@ import time
 import tkinter as tk
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CFG_PATH = os.path.join(BASE, "alight.json")
 DEFAULT_CFG = {
     "port": 7788,
@@ -42,13 +43,18 @@ S_IDLE, S_WORK, S_WAIT, S_STUCK, S_ERR = "idle", "working", "waiting", "stuck", 
 CH_NAME = "gyrb"                # 0=绿 1=黄 2=红 3=蓝
 
 # 统一事件契约：各家 harness 只报"发生了什么"，灯自己决定怎么亮
+#
+# 红灯只留给"阻塞性异常"——会话卡住、等人介入、无法自行恢复。
+# 普通的工具报错 / 测试失败 / 重试成功，都不上灯，否则会出现"狼来了"。
 EVENT_MAP = {
-    "turn.start":  S_WORK, "session.start": S_WORK,
+    "turn.start":  S_WORK, "session.start": S_WORK, "resume": S_WORK,
     "tool.before": S_WORK, "thinking": S_WORK, "generating": S_WORK,
     "permission":  S_WAIT, "approval": S_WAIT, "question": S_WAIT, "input": S_WAIT,
     "turn.end":    S_IDLE, "done": S_IDLE, "stop": S_IDLE, "session.end": S_IDLE,
-    "error":       S_ERR,  "fail": S_ERR, "crash": S_ERR,
+    "blocked":     S_ERR,  "fatal": S_ERR,  "crash": S_ERR,
 }
+# 非阻塞错误：记录但不改灯
+IGNORED_EVENTS = {"error", "fail", "warning", "retry"}
 
 
 def load_cfg():
@@ -78,7 +84,7 @@ class Registry:
         self.merge_window = 3.0
 
     # -- 写入 ----------------------------------------------------------
-    def report(self, aid, state, ttl=120, name=None):
+    def report(self, aid, state, ttl=120, name=None, event=None):
         with self.lock:
             now = time.time()
             old = self.agents.get(aid, {})
@@ -91,10 +97,11 @@ class Registry:
                 "updated": now,
                 "since": old.get("since", now) if prev == state else now,
             }
-            if prev != state:
-                self._emit(prev, state)
+            # 同一状态也可能需要升级提示（blocked -> fatal 的急闪）
+            if prev != state or event in ("fatal", "crash"):
+                self._emit(prev, state, event)
 
-    def _emit(self, prev, cur):
+    def _emit(self, prev, cur, event=None):
         now = time.time()
 
         def push(key, ev):
@@ -109,8 +116,11 @@ class Registry:
             push("done", (0, 5, 400, 240))      # 任务完成：绿慢闪 5 下
         if prev != S_WAIT and cur == S_WAIT:
             push("wait", (1, 3, 250, 250))      # 新的待确认：黄眨 3 下
-        if cur == S_ERR and prev != S_ERR:
-            push("err", (2, 5, 120, 120))       # 严重故障：红急闪 5 下
+        if cur == S_ERR:
+            if event in ("fatal", "crash"):
+                push("fatal", (2, 5, 120, 120))     # 崩溃/不可恢复：红急闪
+            elif prev != S_ERR:
+                push("blocked", (2, 2, 450, 350))   # 阻塞等人：红常亮 + 轻眨 2 下
 
     def push_event(self, ch, n=3, on=250, off=250):
         with self.lock:
@@ -257,13 +267,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif self.path.startswith("/emit"):
             agent = body.get("agent", "agent")
-            state = EVENT_MAP.get(body.get("event", ""))
+            ev = body.get("event", "")
+            if ev in IGNORED_EVENTS:
+                self._json(200, {"ok": True, "ignored": ev,
+                                 "note": "non-blocking error, light unchanged"})
+                return
+            state = EVENT_MAP.get(ev)
             if state is None:
-                self._json(400, {"err": "unknown_event"})
+                self._json(400, {"err": "unknown_event", "event": ev})
                 return
             sid = body.get("session") or ""
             aid = "%s#%s" % (agent, sid) if sid else agent
-            REG.report(aid, state, ttl=body.get("ttl", 90), name=agent)
+            REG.report(aid, state, ttl=body.get("ttl", 90), name=agent, event=ev)
             self._json(200, {"ok": True, "state": state})
         elif self.path.startswith("/mute"):
             REG.set_mute(body.get("on", True))
@@ -536,13 +551,19 @@ class LampWindow:
 
 def _api(cfg, path, body=None, timeout=2):
     url = "http://127.0.0.1:%d%s" % (cfg["port"], path)
-    if body is None:
-        with urlopen(url, timeout=timeout) as r:
+    try:
+        if body is None:
+            with urlopen(url, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        req = Request(url, data=json.dumps(body).encode("utf-8"),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
-    req = Request(url, data=json.dumps(body).encode("utf-8"),
-                  headers={"Content-Type": "application/json"})
-    with urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    except HTTPError as exc:
+        try:
+            return json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            return {"err": "http_%d" % exc.code}
 
 
 def run_cli(args):
@@ -565,15 +586,15 @@ def run_cli(args):
             _api(cfg, "/event", {"ch": ch, "n": n})
             print("event %s x%d" % (args[1], n))
         elif cmd == "emit" and len(args) >= 3:
-            state = EVENT_MAP.get(args[2])
-            if state is None:
+            sid = args[3] if len(args) > 3 else ""
+            res = _api(cfg, "/emit", {"agent": args[1], "event": args[2], "session": sid})
+            if res.get("err"):
                 print("未知事件 %s；可用：%s" % (args[2], ", ".join(sorted(EVENT_MAP))))
                 sys.exit(2)
-            sid = args[3] if len(args) > 3 else ""
-            aid = "%s#%s" % (args[1], sid) if sid else args[1]
-            _api(cfg, "/report", {"id": aid, "state": state,
-                                  "name": args[1], "ttl": 90})
-            print("%s %s -> %s" % (args[1], args[2], state))
+            if res.get("ignored"):
+                print("%s %s -> 非阻塞，灯不变" % (args[1], args[2]))
+            else:
+                print("%s %s -> %s" % (args[1], args[2], res.get("state")))
         elif cmd == "status":
             print(json.dumps(_api(cfg, "/status"), ensure_ascii=False, indent=2))
         elif cmd == "mute":

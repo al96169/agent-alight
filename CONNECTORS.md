@@ -26,10 +26,31 @@
 | `thinking` / `generating` | 模型在生成（无工具调用） | 绿常亮 |
 | `permission` | 等待用户授权 / 确认 | 黄常亮 + 黄眨 3 下 |
 | `question` | 等待用户回答问题 | 黄常亮 + 黄眨 3 下 |
+| `resume` | 阻塞解除，继续执行 | 绿常亮 |
 | `turn.end` | 本轮结束（成功） | 熄灭 + 绿闪 5 下 |
 | `session.end` | 会话关闭 | 熄灭 |
-| `error` | 出错 / 失败 | 红常亮 + 红急闪 |
-| `crash` | 进程崩溃 | 红常亮 + 红急闪 |
+| `blocked` | 会话被阻塞，需要人介入 | 红常亮 + 红轻眨 2 下 |
+| `fatal` / `crash` | 崩溃 / 不可恢复 | 红常亮 + 红急闪 |
+| `error` / `fail` / `warning` | 非阻塞错误 | **不上灯**（忽略） |
+
+### 红灯只给阻塞性异常
+
+这是本契约最重要的一条。**普通错误不点灯。**
+
+| 情况 | 上报什么 |
+|---|---|
+| 工具调用失败，Agent 自己重试并继续 | `error`（忽略，灯不变） |
+| 测试失败，Agent 继续修复 | `error`（忽略） |
+| 权限被拒、认证失效、Agent 停下来等人 | **`blocked`** |
+| 连续重试耗尽、Agent 放弃 | **`blocked`** |
+| 进程崩溃、OOM、无法恢复 | **`fatal`** 或 `crash` |
+
+`error` / `fail` / `warning` / `retry` 会被服务端标记为 ignored，返回
+`{"ok": true, "ignored": "error"}`，不改变任何灯态。
+
+判断不了是否阻塞时，**宁可报 `error`（不上灯），也不要报 `blocked`（假红）**。
+
+阻塞解除后（用户授权、重试成功），上报 `turn.start` 或 `resume` 回到绿灯。
 
 每条事件自动刷新该 Agent 的 TTL（默认 90 秒）。超时会被判为 `stuck`（黄常亮），不会一直停在绿色。
 
@@ -270,6 +291,7 @@ alight status
 | 4 | 两个会话并行 | 一个结束，另一个仍亮 |
 | 5 | 只发 `turn.start` 不发结束 | 90 秒后转黄（stuck），不假装在跑 |
 | 6 | hook 延迟 | 单次调用 < 50ms（curl）/ < 200ms（CLI） |
+| 7 | 发 `error`（非阻塞） | 灯**不变**，不出现红色 |
 
 ---
 
@@ -300,8 +322,10 @@ adapters/
 
 ```
 事件：session.start / turn.start / tool.before / thinking
-      permission / question
-      turn.end / session.end / error / crash
+      permission / question / resume
+      turn.end / session.end
+      blocked / fatal / crash        ← 只有这三个亮红
+      error / fail / warning          ← 忽略，不上灯
 
 通道：alight emit <agent> <event> [session]
       POST http://127.0.0.1:7788/emit
@@ -309,7 +333,7 @@ adapters/
 
 id  ：<agent>#<session>      不传 session 则单实例
 TTL ：90s，超时转黄（stuck）
-硬约束：1s 超时 · 失败静默 · 不重试 · 不求响应
+硬约束：1s 超时 · 失败静默 · 不重试 · 不求响应 · 报不出阻塞就别报红
 ```
 
 ---
