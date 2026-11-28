@@ -29,13 +29,14 @@
 | `resume` | 阻塞解除，继续执行 | 绿常亮 |
 | `turn.end` | 本轮结束（成功） | 熄灭 + 绿闪 5 下 |
 | `session.end` | 会话关闭 | 熄灭 |
-| `blocked` | 会话被阻塞，需要人介入 | 红常亮 + 红轻眨 2 下 |
-| `fatal` / `crash` | 崩溃 / 不可恢复 | 红常亮 + 红急闪 |
+| `blocked` | 会话阻塞，需要人介入 | 红闪 3 下，之后常亮 |
+| `resolved` | 阻塞解除 | 红灯熄灭（不影响其它层） |
 | `error` / `fail` / `warning` | 非阻塞错误 | **不上灯**（忽略） |
 
-### 红灯只给阻塞性异常
+### 红灯的规则
 
-这是本契约最重要的一条。**普通错误不点灯。**
+只有一条：**阻塞异常出现时闪红灯，然后保持红灯亮；异常解除时关掉红灯。**
+`fatal` / `crash` 是 `blocked` 的别名，行为完全相同，不用区分档位。
 
 | 情况 | 上报什么 |
 |---|---|
@@ -43,14 +44,19 @@
 | 测试失败，Agent 继续修复 | `error`（忽略） |
 | 权限被拒、认证失效、Agent 停下来等人 | **`blocked`** |
 | 连续重试耗尽、Agent 放弃 | **`blocked`** |
-| 进程崩溃、OOM、无法恢复 | **`fatal`** 或 `crash` |
-
-`error` / `fail` / `warning` / `retry` 会被服务端标记为 ignored，返回
-`{"ok": true, "ignored": "error"}`，不改变任何灯态。
+| 阻塞解除，继续干活 | **`resume`**（回绿） |
+| 阻塞解除，本轮也结束了 | **`resolved`**（熄灯） |
 
 判断不了是否阻塞时，**宁可报 `error`（不上灯），也不要报 `blocked`（假红）**。
 
-阻塞解除后（用户授权、重试成功），上报 `turn.start` 或 `resume` 回到绿灯。
+### 多 Agent 不冲突
+
+阻塞标记**按 Agent 独立记录**，红灯层是一个聚合结果：
+
+- A 阻塞、B 在跑 → 绿 + 红同时亮；
+- A 解除、B 仍阻塞 → 红灯**保持**；
+- 全部解除 → 红灯才灭；
+- 任何解除动作都不影响绿、黄两层。
 
 每条事件自动刷新该 Agent 的 TTL（默认 90 秒）。超时会被判为 `stuck`（黄常亮），不会一直停在绿色。
 
@@ -292,6 +298,7 @@ alight status
 | 5 | 只发 `turn.start` 不发结束 | 90 秒后转黄（stuck），不假装在跑 |
 | 6 | hook 延迟 | 单次调用 < 50ms（curl）/ < 200ms（CLI） |
 | 7 | 发 `error`（非阻塞） | 灯**不变**，不出现红色 |
+| 8 | 两个会话都发 `blocked`，解除一个 | 红灯保持，直到全部解除 |
 
 ---
 
@@ -322,9 +329,10 @@ adapters/
 
 ```
 事件：session.start / turn.start / tool.before / thinking
-      permission / question / resume
+      permission / question
       turn.end / session.end
-      blocked / fatal / crash        ← 只有这三个亮红
+      blocked / fatal / crash        ← 红闪 3 下，然后常亮
+      resolved / resume              ← 红灯熄灭
       error / fail / warning          ← 忽略，不上灯
 
 通道：alight emit <agent> <event> [session]

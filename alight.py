@@ -30,7 +30,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 CFG_PATH = os.path.join(BASE, "alight.json")
 DEFAULT_CFG = {
     "port": 7788,
@@ -44,13 +44,14 @@ CH_NAME = "gyrb"                # 0=绿 1=黄 2=红 3=蓝
 
 # 统一事件契约：各家 harness 只报"发生了什么"，灯自己决定怎么亮
 #
-# 红灯只留给"阻塞性异常"——会话卡住、等人介入、无法自行恢复。
-# 普通的工具报错 / 测试失败 / 重试成功，都不上灯，否则会出现"狼来了"。
+# 红灯只有一条规则：阻塞异常出现 → 闪 3 下 → 常亮；异常解除 → 熄灭。
+# 普通工具报错不上灯，避免"狼来了"。
 EVENT_MAP = {
     "turn.start":  S_WORK, "session.start": S_WORK, "resume": S_WORK,
     "tool.before": S_WORK, "thinking": S_WORK, "generating": S_WORK,
     "permission":  S_WAIT, "approval": S_WAIT, "question": S_WAIT, "input": S_WAIT,
     "turn.end":    S_IDLE, "done": S_IDLE, "stop": S_IDLE, "session.end": S_IDLE,
+    "resolved":    S_IDLE,                       # 阻塞解除
     "blocked":     S_ERR,  "fatal": S_ERR,  "crash": S_ERR,
 }
 # 非阻塞错误：记录但不改灯
@@ -97,11 +98,15 @@ class Registry:
                 "updated": now,
                 "since": old.get("since", now) if prev == state else now,
             }
-            # 同一状态也可能需要升级提示（blocked -> fatal 的急闪）
-            if prev != state or event in ("fatal", "crash"):
+            # 同状态也可能需要提示（重复的 blocked 不再闪）
+            if prev != state:
                 self._emit(prev, state, event)
 
     def _emit(self, prev, cur, event=None):
+        # 解除阻塞只改状态，不产生任何闪烁
+        if event == "resolved":
+            return
+
         now = time.time()
 
         def push(key, ev):
@@ -116,11 +121,8 @@ class Registry:
             push("done", (0, 5, 400, 240))      # 任务完成：绿慢闪 5 下
         if prev != S_WAIT and cur == S_WAIT:
             push("wait", (1, 3, 250, 250))      # 新的待确认：黄眨 3 下
-        if cur == S_ERR:
-            if event in ("fatal", "crash"):
-                push("fatal", (2, 5, 120, 120))     # 崩溃/不可恢复：红急闪
-            elif prev != S_ERR:
-                push("blocked", (2, 2, 450, 350))   # 阻塞等人：红常亮 + 轻眨 2 下
+        if cur == S_ERR and prev != S_ERR:
+            push("blocked", (2, 3, 250, 250))   # 阻塞异常：红闪 3 下，之后常亮
 
     def push_event(self, ch, n=3, on=250, off=250):
         with self.lock:
