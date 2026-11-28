@@ -1,0 +1,6 @@
+{
+  "port": 7788,
+  "transport": "none",
+  "serial_port": "COM5",
+  "baud": 115200
+}
