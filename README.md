@@ -17,6 +17,67 @@
 现有方案的问题：商业 busy light 都是单面板（有朝向）、只支持单会话；开源项目多是「一个 Agent 一盏灯」。
 本项目把**多 Agent 聚合 + 每层独立语义 + 360° 全向**放在一起。
 
+## 架构
+
+```mermaid
+flowchart LR
+    subgraph H["Harness 工具"]
+        H1["Claude Code"]
+        H2["Codex"]
+        H3["TRAE / 豆包"]
+        H4["自建 Agent"]
+    end
+
+    subgraph A["连接器 · 各家自行实现"]
+        A1["hooks 适配"]
+        A2["MCP / CLI"]
+        A3["被动探测"]
+    end
+
+    subgraph C["alight · 本工具"]
+        C1["事件聚合<br/>每层独立"]
+        C2["灯语渲染<br/>持续态 + 事件"]
+        C3["SerialTransport<br/>唯一硬件适配点"]
+    end
+
+    L["灯光设备<br/>USB 串口三色灯"]
+
+    H1 --> A1
+    H2 --> A1
+    H4 --> A2
+    H3 --> A3
+    A1 -->|"HTTP / CLI"| C1
+    A2 --> C1
+    A3 --> C1
+    C1 --> C2 --> C3 -->|"串口协议"| L
+```
+
+| 层 | 谁负责 | 产出 |
+|---|---|---|
+| Harness | 各工具自己 | 生命周期事件（开始 / 待确认 / 结束 / 阻塞） |
+| 连接器 | 各工具或社区，**不在本仓库** | 把自家事件翻译成标准事件，调 HTTP `/emit` 或 CLI |
+| alight | 本仓库 | 多 Agent 聚合、灯语与闪烁编排 |
+| 设备驱动 | 本仓库 `SerialTransport` | 把「哪层亮 + 闪烁」编码成厂家协议 |
+| 灯光设备 | 厂家 | 亮 / 灭 |
+
+连接器只依赖事件契约（见 [CONNECTORS.md](CONNECTORS.md)），所以任何 harness 都能自己接；alight 只依赖「每层一个开关」的抽象，不关心灯长什么样。
+
+### 换了设备要改哪里
+
+不同厂家的灯，串口协议通常不一样（字节格式、是否有校验、是逐层写还是整帧写）。换设备时只需要动一处：
+
+1. 找到厂家协议文档（波特率、帧格式）；
+2. 改 `alight.py` 里 `SerialTransport._write()` 的编码，或新增一个 `Transport` 子类；
+3. 在 `alight.json` 里把 `transport` 指向新实现。
+
+**聚合逻辑、灯语、连接器都不用动。** 现在的默认实现发的是 JSON Lines：
+
+```json
+{"v":1,"layers":{"g":1,"y":0,"r":0,"b":0}}
+{"v":1,"ev":{"ch":"r","n":3,"on":250,"off":250}}
+{"v":1,"hb":1}
+```
+
 ## 灯语
 
 每一层是独立的存在性指示器；**持续状态用常亮，瞬时事件用闪烁，两者叠加而不是互相覆盖**。
@@ -101,7 +162,7 @@ curl -s --max-time 1 -X POST http://127.0.0.1:7788/emit \
 - 静音：无蜂鸣器、无继电器、PWM ≥1kHz
 - 360°：乳白扩散罩 + 层间隔光 + 顶部遮光檐
 
-串口适配层在 `alight.py` 的 `SerialTransport`，只等协议。
+串口适配层在 `alight.py` 的 `SerialTransport`。换不同厂家的设备，只需按厂家协议改这一处，见上面的「换了设备要改哪里」。
 
 ## License
 
