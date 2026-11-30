@@ -78,8 +78,8 @@ class KiraLamp:
             self.ser.reset_input_buffer()
         except Exception:
             pass
+        self._cur_key = None
         self._cur_name = None
-        self._cur_on = False
 
     # -- 底层 ----------------------------------------------------------
     def close(self):
@@ -131,38 +131,69 @@ class KiraLamp:
         k = self.brightness
         return int(r * k), int(g * k), int(b * k)
 
-    def set_color(self, name):
-        """切换颜色。同色只切使能位，减少串口写入。"""
-        if name == "off":
-            if self._cur_on:
-                self.write_reg(REG_ENABLE, 0)
-                self._cur_on = False
+    def read_mode(self):
+        """0x00FB：1 = 三色灯（红/绿/黄），0 = 七色灯（红/绿/蓝）。"""
+        return self.read_regs(0x00FB, 1)[0]
+
+    def set_layers(self, red, yellow, green):
+        """三色灯：三个通道各自独立，可同时亮。
+
+        寄存器 0x0001 = 红，0x0003 = 绿，0x0002 = 第三个通道
+        （三色灯是黄，七色灯是蓝）。整帧一次写完，避免中间态闪烁。
+        """
+        v = PWM_MAX * self.brightness
+        r = int(v) if red else 0
+        y = int(v) if yellow else 0
+        g = int(v) if green else 0
+        key = (r, y, g)
+        if key == self._cur_key:
             return
-        if name == self._cur_name:
-            if not self._cur_on:
-                self.write_reg(REG_ENABLE, 1)
-                self._cur_on = True
-            return
-        r, g, b = self._scale(COLORS.get(name, (0, 0, 0)))
+        any_on = bool(r or y or g)
         self.ser.reset_input_buffer()
-        # 一次写 0x0001~0x0005：红、蓝、绿、使能、常亮
         body = [0x10, 0, 0x01, 0, 5, 10,
-                r >> 8, r & 0xFF,
-                b >> 8, b & 0xFF,
-                g >> 8, g & 0xFF,
-                0, 1,
-                0, 0]
+                r >> 8, r & 0xFF,      # 0x0001 红
+                y >> 8, y & 0xFF,      # 0x0002 黄 / 蓝
+                g >> 8, g & 0xFF,      # 0x0003 绿
+                0, 1 if any_on else 0,  # 0x0004 使能
+                0, 0]                   # 0x0005 常亮
         self._transact(body, expect=8)
-        self._cur_name = name
-        self._cur_on = True
+        self._cur_key = key
+        self._cur_name = None if not any_on else "custom"
+
+    def set_color(self, name):
+        """单色便捷入口（给命令行调试用）。"""
+        if name == "off":
+            self.set_layers(False, False, False)
+        elif name == "red":
+            self.set_layers(True, False, False)
+        elif name in ("yellow", "blue"):
+            self.set_layers(False, True, False)
+        elif name == "green":
+            self.set_layers(False, False, True)
+        else:
+            r, g, b = self._scale(COLORS.get(name, (0, 0, 0)))
+            self.ser.reset_input_buffer()
+            body = [0x10, 0, 0x01, 0, 5, 10,
+                    r >> 8, r & 0xFF,
+                    b >> 8, b & 0xFF,
+                    g >> 8, g & 0xFF,
+                    0, 1,
+                    0, 0]
+            self._transact(body, expect=8)
+            self._cur_key = (r, b, g)
+
+    def set_reg(self, reg, value):
+        """直接写单个寄存器，用来逐路确认硬件接线。"""
+        self.write_reg(reg, int(value))
+        self._cur_key = None
 
     def set_blink(self, period_ms):
         """0 = 常亮；正数为闪烁半周期 ms。"""
         self.write_reg(REG_BLINK, max(0, int(period_ms)))
 
     def selftest(self):
-        """逐色点亮一遍：红→黄→绿→蓝→灭，每色 250ms，静音。"""
-        for name in ("red", "yellow", "green", "blue"):
+        """逐色点亮一遍：红→黄→绿→灭，每色 250ms，静音。"""
+        for name in ("red", "yellow", "green"):
             self.set_color(name)
             time.sleep(0.25)
         self.set_color("off")

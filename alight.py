@@ -13,7 +13,8 @@ alight - Agent 状态灯 v2（悬浮窗验证版）
     python alight.py event <g|y|r> [n]    手动触发一次闪烁
     python alight.py demo                 启动并自动演示全部灯语
     python alight.py doctor               诊断硬件（串口/站号/在线）
-    python alight.py lamp [颜色...]        直接点灯（red/yellow/green/blue/off/test）
+    python alight.py lamp [颜色...]        直接点灯（red/yellow/green/off/test）
+    python alight.py lamp reg 0x0002 1999  直接写单个寄存器（查接线用）
 
 灯语 v2：
     layers = 持续态（哪几层亮）    ev = 瞬时事件（某层闪 N 下，不改变持续态）
@@ -41,6 +42,7 @@ DEFAULT_CFG = {
     "baud": 9600,               # 出厂默认 9600 8N1
     "slave": 1,                 # 出厂站号 1
     "brightness": 0.6,          # 亮度系数 0-1，办公室别开满
+    "mode": "layers",           # layers=三色灯三路独立 | single=七色单灯归并一色
 }
 
 S_IDLE, S_WORK, S_WAIT, S_STUCK, S_ERR = "idle", "working", "waiting", "stuck", "error"
@@ -200,11 +202,11 @@ class NullTransport(Transport):
 
 
 class ModbusTransport(Transport):
-    """KD-ALB（KiraDana）单灯：三层灯语压缩成单色，闪烁由渲染层切成亮/灭。
+    """KiraDana KD-ALB 报警灯，Modbus RTU。
 
-    设备只有一颗 RGB 灯珠，同一时刻只能一个颜色，所以按严重度归并：
-    阻塞(红) > 离线(蓝) > 待确认(黄) > 在跑(绿)。
-    串口 I/O 放在后台线程，GUI 只改目标状态，不会卡界面。
+    三色灯（红/黄/绿三路独立）时直接按层驱动，三层可以同时亮；
+    七色灯（单颗 RGB）时退化为按严重度归并成一色。
+    串口 I/O 放后台线程，GUI 只改目标状态，不会卡界面。
     """
 
     ORDER = ((2, "red"), (3, "blue"), (1, "yellow"), (0, "green"))
@@ -215,8 +217,8 @@ class ModbusTransport(Transport):
         self.baud = int(cfg.get("baud", 9600))
         self.slave = int(cfg.get("slave", 1))
         self.brightness = float(cfg.get("brightness", 0.6))
+        self.mode = cfg.get("mode", "layers")   # layers=三色灯 | single=七色单灯
         self.lamp = None
-        self.online = False
         self.want = None
         self.sent = None
         self.wake = threading.Event()
@@ -224,14 +226,18 @@ class ModbusTransport(Transport):
         threading.Thread(target=self._worker, daemon=True).start()
 
     # -- GUI 线程只写目标状态 ------------------------------------------
-    def send_layers(self, layers):
-        target = None
-        for idx, name in self.ORDER:
+    def _target(self, layers):
+        r, y, g = bool(layers.get(2)), bool(layers.get(1)), bool(layers.get(0))
+        if self.mode == "layers":
+            return (r, y, g)
+        for idx, name in self.ORDER:            # 七色灯：取最严重的一色
             if layers.get(idx):
-                target = name
-                break
+                return name
+        return None
+
+    def send_layers(self, layers):
         with self.lock:
-            self.want = target
+            self.want = self._target(layers)
         self.wake.set()
 
     def send_event(self, ev):
@@ -241,6 +247,12 @@ class ModbusTransport(Transport):
         self.wake.set()
 
     # -- 后台线程 ------------------------------------------------------
+    def _apply(self, want):
+        if self.mode == "layers":
+            self.lamp.set_layers(*want)
+        else:
+            self.lamp.set_color(want or "off")
+
     def _worker(self):
         backoff = 1.0
         next_try = 0.0
@@ -259,7 +271,7 @@ class ModbusTransport(Transport):
                 backoff = 1.0
             try:
                 if want != self.sent:
-                    self.lamp.set_color(want or "off")
+                    self._apply(want)
                     self.sent = want
                 elif not self.lamp.ping():
                     raise RuntimeError("设备无响应")
@@ -277,7 +289,12 @@ class ModbusTransport(Transport):
                 print("[alight] %s 无应答（在位标识不是 0xA5A5），检查站号/波特率/接线" % self.port)
                 return False
             self.lamp, self.sent = lamp, None
-            print("[alight] 已连接 %s @%d，站号 %d" % (self.port, self.baud, self.slave))
+            try:
+                kind = "三色" if lamp.read_mode() == 1 else "七色"
+            except Exception:
+                kind = "未知"
+            print("[alight] 已连接 %s @%d，站号 %d，%s灯" %
+                  (self.port, self.baud, self.slave, kind))
             return True
         except ImportError:
             print("[alight] 缺少 pyserial：python -m pip install pyserial")
@@ -682,8 +699,10 @@ def cmd_doctor(cfg):
             return 1
         print("√ %s 在线，站号 %d" % (port, lamp.slave))
         regs = lamp.read_regs(0x0001, 8)
-        print("   当前 RGB=%s 使能=%d 闪烁=%d 蜂鸣=%d" %
-              (regs[0::3][:3], regs[3], regs[4], regs[5]))
+        print("   RGB 暂存 = 红%d 蓝/黄%d 绿%d，使能=%d 闪烁=%d 蜂鸣=%d" %
+              (regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]))
+        mode = lamp.read_mode()
+        print("   灯型 = %s（0x00FB=%d）" % ("三色灯" if mode == 1 else "七色灯", mode))
         print("   上电配置=0x%04X 串口参数=0x%04X" %
               (lamp.read_regs(0x00FC, 1)[0], lamp.read_regs(0x00FE, 1)[0]))
         return 0
@@ -700,10 +719,15 @@ def cmd_lamp(cfg, args):
         if not lamp.prepare():
             print("× 设备无应答")
             return 1
-        seq = args[1:] or ["red", "yellow", "green", "blue", "off"]
+        seq = args[1:] or ["red", "yellow", "green", "off"]
         if seq == ["test"]:
             lamp.selftest()
             print("自检完成")
+            return 0
+        if seq[0] == "reg" and len(seq) >= 3:
+            reg, value = int(seq[1], 0), int(seq[2])
+            lamp.set_reg(reg, value)
+            print("已写寄存器 0x%04X = %d" % (reg, value))
             return 0
         for name in seq:
             print("→", name)
