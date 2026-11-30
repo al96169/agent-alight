@@ -243,13 +243,17 @@ class ModbusTransport(Transport):
     # -- 后台线程 ------------------------------------------------------
     def _worker(self):
         backoff = 1.0
+        next_try = 0.0
         while True:
-            self.wake.wait(backoff)
+            self.wake.wait(1.0)
             self.wake.clear()
+            if time.time() < next_try:
+                continue                    # 重连退避期间不再打串口
             with self.lock:
                 want = self.want
             if self.lamp is None:
                 if not self._connect():
+                    next_try = time.time() + backoff
                     backoff = min(backoff * 2, 30.0)
                     continue
                 backoff = 1.0
@@ -262,6 +266,7 @@ class ModbusTransport(Transport):
             except Exception as exc:
                 print("[alight] 灯连接异常：%s，稍后重连" % exc)
                 self._close()
+                next_try = time.time() + 2.0
 
     def _connect(self):
         try:
