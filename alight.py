@@ -12,6 +12,8 @@ alight - Agent 状态灯 v2（悬浮窗验证版）
     python alight.py status               查看当前所有 Agent 与灯态
     python alight.py event <g|y|r> [n]    手动触发一次闪烁
     python alight.py demo                 启动并自动演示全部灯语
+    python alight.py doctor               诊断硬件（串口/站号/在线）
+    python alight.py lamp [颜色...]        直接点灯（red/yellow/green/blue/off/test）
 
 灯语 v2：
     layers = 持续态（哪几层亮）    ev = 瞬时事件（某层闪 N 下，不改变持续态）
@@ -30,13 +32,15 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 CFG_PATH = os.path.join(BASE, "alight.json")
 DEFAULT_CFG = {
     "port": 7788,
-    "transport": "none",        # none | serial
-    "serial_port": "COM5",
-    "baud": 115200,
+    "transport": "none",        # none | modbus
+    "serial_port": "COM4",      # KD-ALB 报警灯的虚拟串口
+    "baud": 9600,               # 出厂默认 9600 8N1
+    "slave": 1,                 # 出厂站号 1
+    "brightness": 0.6,          # 亮度系数 0-1，办公室别开满
 }
 
 S_IDLE, S_WORK, S_WAIT, S_STUCK, S_ERR = "idle", "working", "waiting", "stuck", "error"
@@ -192,34 +196,102 @@ class Transport:
 
 
 class NullTransport(Transport):
-    """现在：只做软件灯。等硬件协议到了，实现 SerialTransport 即可。"""
+    """没有硬件时占位：灯语只在悬浮窗里跑。"""
 
 
-class SerialTransport(Transport):
-    def __init__(self, port, baud=115200):
-        import serial              # 需要 pyserial
-        self.ser = serial.Serial(port, baud, timeout=0)
+class ModbusTransport(Transport):
+    """KD-ALB（KiraDana）单灯：三层灯语压缩成单色，闪烁由渲染层切成亮/灭。
 
-    def _write(self, payload):
-        self.ser.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    设备只有一颗 RGB 灯珠，同一时刻只能一个颜色，所以按严重度归并：
+    阻塞(红) > 离线(蓝) > 待确认(黄) > 在跑(绿)。
+    串口 I/O 放在后台线程，GUI 只改目标状态，不会卡界面。
+    """
 
+    ORDER = ((2, "red"), (3, "blue"), (1, "yellow"), (0, "green"))
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.port = cfg.get("serial_port", "COM4")
+        self.baud = int(cfg.get("baud", 9600))
+        self.slave = int(cfg.get("slave", 1))
+        self.brightness = float(cfg.get("brightness", 0.6))
+        self.lamp = None
+        self.online = False
+        self.want = None
+        self.sent = None
+        self.wake = threading.Event()
+        self.lock = threading.Lock()
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    # -- GUI 线程只写目标状态 ------------------------------------------
     def send_layers(self, layers):
-        self._write({"v": 1, "layers": {CH_NAME[i]: int(bool(layers[i])) for i in range(4)}})
+        target = None
+        for idx, name in self.ORDER:
+            if layers.get(idx):
+                target = name
+                break
+        with self.lock:
+            self.want = target
+        self.wake.set()
 
     def send_event(self, ev):
-        ch, n, on, off = ev
-        self._write({"v": 1, "ev": {"ch": CH_NAME[ch], "n": n, "on": on, "off": off}})
+        pass                       # 设备不自己闪，闪烁由渲染层切换亮/灭
 
     def heartbeat(self):
-        self._write({"v": 1, "hb": 1})
+        self.wake.set()
+
+    # -- 后台线程 ------------------------------------------------------
+    def _worker(self):
+        backoff = 1.0
+        while True:
+            self.wake.wait(backoff)
+            self.wake.clear()
+            with self.lock:
+                want = self.want
+            if self.lamp is None:
+                if not self._connect():
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+                backoff = 1.0
+            try:
+                if want != self.sent:
+                    self.lamp.set_color(want or "off")
+                    self.sent = want
+                elif not self.lamp.ping():
+                    raise RuntimeError("设备无响应")
+            except Exception as exc:
+                print("[alight] 灯连接异常：%s，稍后重连" % exc)
+                self._close()
+
+    def _connect(self):
+        try:
+            from kiradana_lamp import KiraLamp
+            lamp = KiraLamp(self.port, self.baud, self.slave, self.brightness)
+            if not lamp.prepare():
+                lamp.close()
+                print("[alight] %s 无应答（在位标识不是 0xA5A5），检查站号/波特率/接线" % self.port)
+                return False
+            self.lamp, self.sent = lamp, None
+            print("[alight] 已连接 %s @%d，站号 %d" % (self.port, self.baud, self.slave))
+            return True
+        except ImportError:
+            print("[alight] 缺少 pyserial：python -m pip install pyserial")
+        except Exception as exc:
+            print("[alight] 打开 %s 失败：%s" % (self.port, exc))
+        return False
+
+    def _close(self):
+        if self.lamp is not None:
+            try:
+                self.lamp.close()
+            except Exception:
+                pass
+        self.lamp, self.sent = None, None
 
 
 def make_transport(cfg):
-    if cfg.get("transport") == "serial":
-        try:
-            return SerialTransport(cfg["serial_port"], cfg.get("baud", 115200))
-        except Exception as exc:
-            print("[alight] 串口打开失败，退回软件灯：", exc)
+    if cfg.get("transport") in ("modbus", "serial"):
+        return ModbusTransport(cfg)
     return NullTransport()
 
 
@@ -568,9 +640,86 @@ def _api(cfg, path, body=None, timeout=2):
             return {"err": "http_%d" % exc.code}
 
 
+def cmd_doctor(cfg):
+    """不通灯也能查：串口在不在、能不能开、是不是这台灯。"""
+    print("配置：", json.dumps({k: cfg.get(k) for k in
+          ("transport", "serial_port", "baud", "slave", "brightness")},
+          ensure_ascii=False))
+    try:
+        import serial
+        import serial.tools.list_ports as lp
+    except ImportError:
+        print("× 缺少 pyserial：python -m pip install pyserial")
+        return 1
+    ports = list(lp.comports())
+    if not ports:
+        print("× 没找到任何串口，检查 USB 线和灯是否上电")
+        return 1
+    print("可用串口：")
+    for p in ports:
+        print("   %-6s %s  [%s]" % (p.device, p.description, p.hwid))
+    port = cfg.get("serial_port")
+    if port not in [p.device for p in ports]:
+        print("× 配置里的 %s 不存在，改 alight.json 的 serial_port" % port)
+        return 1
+    try:
+        from kiradana_lamp import KiraLamp
+        lamp = KiraLamp(port, int(cfg.get("baud", 9600)), int(cfg.get("slave", 1)),
+                        float(cfg.get("brightness", 0.6)))
+    except Exception as exc:
+        print("× 打不开 %s：%s" % (port, exc))
+        print("  常见原因：串口被别的程序占用；USB 线只有供电；驱动未就绪（可重插）")
+        return 1
+    try:
+        if not lamp.ping():
+            print("× %s 能打开但没有应答（在位标识不是 0xA5A5）" % port)
+            print("  检查：站号/波特率是否被改过、A/B 线序、灯是否真实上电")
+            return 1
+        print("√ %s 在线，站号 %d" % (port, lamp.slave))
+        regs = lamp.read_regs(0x0001, 8)
+        print("   当前 RGB=%s 使能=%d 闪烁=%d 蜂鸣=%d" %
+              (regs[0::3][:3], regs[3], regs[4], regs[5]))
+        print("   上电配置=0x%04X 串口参数=0x%04X" %
+              (lamp.read_regs(0x00FC, 1)[0], lamp.read_regs(0x00FE, 1)[0]))
+        return 0
+    finally:
+        lamp.close()
+
+
+def cmd_lamp(cfg, args):
+    """不启动悬浮窗，直接点灯验证硬件。"""
+    from kiradana_lamp import KiraLamp
+    lamp = KiraLamp(cfg.get("serial_port", "COM4"), int(cfg.get("baud", 9600)),
+                    int(cfg.get("slave", 1)), float(cfg.get("brightness", 0.6)))
+    try:
+        if not lamp.prepare():
+            print("× 设备无应答")
+            return 1
+        seq = args[1:] or ["red", "yellow", "green", "blue", "off"]
+        if seq == ["test"]:
+            lamp.selftest()
+            print("自检完成")
+            return 0
+        for name in seq:
+            print("→", name)
+            lamp.set_color(name)
+            time.sleep(1.0)
+        return 0
+    finally:
+        lamp.close()
+
+
 def run_cli(args):
     cfg = load_cfg()
     cmd = args[0]
+    if cmd == "doctor":
+        sys.exit(cmd_doctor(cfg))
+    if cmd == "lamp":
+        try:
+            sys.exit(cmd_lamp(cfg, args))
+        except Exception as exc:
+            print("× 点灯失败：", exc)
+            sys.exit(1)
     try:
         if cmd == "report" and len(args) >= 3:
             ttl = int(args[3]) if len(args) > 3 else 120

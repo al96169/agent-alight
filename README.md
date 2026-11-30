@@ -37,10 +37,11 @@ flowchart LR
     subgraph C["alight · 本工具"]
         C1["事件聚合<br/>每层独立"]
         C2["灯语渲染<br/>持续态 + 事件"]
-        C3["SerialTransport<br/>唯一硬件适配点"]
+        C3["色彩归并<br/>多层 → 单色"]
+        C4["ModbusTransport<br/>唯一硬件适配点"]
     end
 
-    L["灯光设备<br/>USB 串口三色灯"]
+    L["报警灯<br/>KiraDana KD-ALB"]
 
     H1 --> A1
     H2 --> A1
@@ -49,7 +50,7 @@ flowchart LR
     A1 -->|"HTTP / CLI"| C1
     A2 --> C1
     A3 --> C1
-    C1 --> C2 --> C3 -->|"串口协议"| L
+    C1 --> C2 --> C3 --> C4 -->|"Modbus RTU"| L
 ```
 
 | 层 | 谁负责 | 产出 |
@@ -57,26 +58,33 @@ flowchart LR
 | Harness | 各工具自己 | 生命周期事件（开始 / 待确认 / 结束 / 阻塞） |
 | 连接器 | 各工具或社区，**不在本仓库** | 把自家事件翻译成标准事件，调 HTTP `/emit` 或 CLI |
 | alight | 本仓库 | 多 Agent 聚合、灯语与闪烁编排 |
-| 设备驱动 | 本仓库 `SerialTransport` | 把「哪层亮 + 闪烁」编码成厂家协议 |
+| 色彩归并 | 本仓库 `ModbusTransport` | 多层归并成一个颜色（单灯硬件） |
+| 设备驱动 | 本仓库 `kiradana_lamp.py` | 把颜色编码成厂家 Modbus 帧 |
 | 灯光设备 | 厂家 | 亮 / 灭 |
 
 连接器只依赖事件契约（见 [CONNECTORS.md](CONNECTORS.md)），所以任何 harness 都能自己接；alight 只依赖「每层一个开关」的抽象，不关心灯长什么样。
 
 ### 换了设备要改哪里
 
-不同厂家的灯，串口协议通常不一样（字节格式、是否有校验、是逐层写还是整帧写）。换设备时只需要动一处：
+不同厂家的灯，通信协议通常不一样（帧格式、校验、寄存器地址）。换设备时只需要动两处：
 
-1. 找到厂家协议文档（波特率、帧格式）；
-2. 改 `alight.py` 里 `SerialTransport._write()` 的编码，或新增一个 `Transport` 子类；
-3. 在 `alight.json` 里把 `transport` 指向新实现。
+1. `kiradana_lamp.py` 的 `KiraLamp`（或新写一个驱动类），负责「设颜色 / 开关 / 静音」；
+2. `alight.py` 的 `ModbusTransport._connect()`，把驱动类接进来。
 
-**聚合逻辑、灯语、连接器都不用动。** 现在的默认实现发的是 JSON Lines：
+**聚合逻辑、灯语、连接器都不用动。**
 
-```json
-{"v":1,"layers":{"g":1,"y":0,"r":0,"b":0}}
-{"v":1,"ev":{"ch":"r","n":3,"on":250,"off":250}}
-{"v":1,"hb":1}
-```
+当前适配的设备是 KiraDana **KD-ALB** 系列（USB/RS485/RS232，Modbus RTU 从站，默认站号 1、9600 8N1）：
+
+| 寄存器 | 作用 |
+|---|---|
+| `0x0001` / `0x0002` / `0x0003` | 红 / 蓝 / 绿 PWM，0–1999 |
+| `0x0004` | 灯使能 0/1 |
+| `0x0005` | 闪烁周期 ms（0=常亮） |
+| `0x0006` | 蜂鸣音调（0=静音） |
+| `0x00FC` | 上电配置（写 `0x01` = 关自检 + 不点亮 + 静音） |
+| `0x00FD` | 在位标识，读回 `0xA5A5` |
+
+驱动启动时会先写 `0x00FC=0x01` 关掉**上电自检和蜂鸣**，对应「放办公室不能响」的要求。
 
 ## 灯语
 
@@ -92,20 +100,34 @@ flowchart LR
 | 黄 | 眨 3 下 | 有新的待确认事项 |
 | 红 | 闪 3 下后常亮 | 有会话阻塞，需要人介入 |
 | 红 | 熄灭 | 阻塞解除 |
+| 红黄绿 | 逐层亮 + 全闪 2 次 | 开机自检（无声） |
 
 **红灯只有一条规则**：阻塞异常出现 → 闪 3 下 → 常亮；异常解除 → 熄灭。
 工具报错、测试失败、重试成功这类非阻塞错误一律不上灯——否则一次假红就会让人永久不再信任这盏灯。
 红灯按 Agent 独立记录，多个 Agent 同时阻塞时红灯保持亮，全部解除才熄灭，且不影响绿黄两层。
-| 红黄绿 | 逐层亮 + 全闪 2 次 | 开机自检（无声） |
 
 两条设计取舍：
 
 - **红色只表示故障。** 完成用绿，避免「好事的红」和「坏事的红」混在一起，远处不用数闪次。
 - **「眨 N 下」是在当前状态上 toggle。** 绿灯已经常亮时，新任务开始会先熄灭再亮，否则根本看不见。
 
+### 单灯硬件怎么显示「三层」
+
+本项目适配的第一款实机是 **KiraDana KD-ALB**：一颗 RGB 灯珠 + 蜂鸣器，Modbus RTU，同一时刻只能显示一个颜色。
+所以上表的三层在单灯上会被压成一个颜色，按严重度归并：
+
+```
+阻塞(红) > 离线(蓝) > 待确认(黄) > 在跑(绿) > 熄
+```
+
+只要有会话阻塞就显示红，红解除后自动回落到黄或绿。闪烁仍由渲染层每 40ms 切换亮/灭实现，
+不依赖设备自身的闪烁周期（这样「闪 3 下就停」才可控）。
+
+要真正做到多层同时亮，需要换成多层塔灯（每层一路开关）。
+
 ## 快速开始
 
-需要 Windows + Python 3.9+，**无第三方依赖**（只用标准库）。
+需要 Windows + Python 3.9+。软件悬浮灯**零第三方依赖**；接硬件只多一个 `pyserial`。
 
 ```bash
 git clone https://github.com/al96169/agent-alight.git
@@ -119,7 +141,8 @@ python alight.py
 python alight.py emit claude turn.start      # 绿常亮 + 绿眨 3 下
 python alight.py emit claude permission      # 黄常亮 + 黄眨 3 下
 python alight.py emit claude turn.end        # 熄灭 + 绿闪 5 下
-python alight.py emit claude error           # 红常亮 + 红急闪
+python alight.py emit claude blocked         # 红闪 3 下 + 红常亮
+python alight.py emit claude resolved        # 红灯熄灭
 python alight.py status                      # 查看所有 Agent
 ```
 
@@ -130,6 +153,18 @@ python alight.py status                      # 查看所有 Agent
 ```bash
 python alight.py demo
 ```
+
+### 接硬件
+
+```bash
+python -m pip install pyserial
+copy alight.example.json alight.json     # 改成你的串口号
+python alight.py doctor                  # 诊断：串口在不在、灯有没有应答
+python alight.py lamp red yellow green blue off   # 直接点灯，不开窗口
+python alight.py                         # 正常启动，灯跟着状态变
+```
+
+灯没接上也不会报错，悬浮窗照常工作，后台每 1–30 秒重试一次连接。
 
 ## HTTP API
 
@@ -154,15 +189,21 @@ curl -s --max-time 1 -X POST http://127.0.0.1:7788/emit \
 
 **[CONNECTORS.md](CONNECTORS.md)**
 
-## 硬件（规划中）
+## 硬件
 
-目标硬件：二手工业多层信号灯（DC24V、常亮型、3–4 层）+ ESP32-C3 + 3 路 MOS，总成本约 ¥45–55。
+### 当前实机：KiraDana KD-ALB
 
-- 接线：共阳极，低电平驱动，MOS 低边开关
-- 静音：无蜂鸣器、无继电器、PWM ≥1kHz
-- 360°：乳白扩散罩 + 层间隔光 + 顶部遮光檐
+成品工业报警灯，USB（CH340/CH341 虚拟串口）直连电脑，无需自搭电路。
 
-串口适配层在 `alight.py` 的 `SerialTransport`。换不同厂家的设备，只需按厂家协议改这一处，见上面的「换了设备要改哪里」。
+- **单灯**：一颗 RGB 灯珠，7 种颜色，带蜂鸣器
+- **协议**：Modbus RTU 从站，默认站号 1、9600 8N1
+- **静音**：驱动启动即写 `0x00FC=0x01` 关掉上电自检，蜂鸣音量写 0
+- **360°**：圆柱乳白罩，全向可视
+
+### 规划中：多层塔灯
+
+如果要多层同时亮（真正独立的三色），需要工业塔灯 + ESP32-C3 + 3 路 MOS，约 ¥45–55：
+共阳极、低电平驱动、无蜂鸣器、PWM ≥1kHz。届时只需新增一个 `Transport` 子类，聚合逻辑不用改。
 
 ## License
 
