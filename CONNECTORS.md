@@ -239,7 +239,7 @@ TRAE 的实测配置（`%userprofile%/.trae-cn/hooks.json`，全局生效）：
         "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=turn.end\"" } ] }
     ],
     "Notification": [
-      { "matcher": "permission_prompt",
+      { "matcher": "permission_prompt|ask_user_question|browser_interaction|document_review",
         "hooks": [ { "type": "command",
           "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=permission\"" } ] },
       { "matcher": "idle_prompt",
@@ -253,6 +253,7 @@ TRAE 的实测配置（`%userprofile%/.trae-cn/hooks.json`，全局生效）：
 几条踩过的坑：
 
 - TRAE 的 hook 在 Windows 上跑在 PowerShell 里，POST 的 JSON body 转义极易出错（会被拆成 `{agent:TRAE}`），所以用 GET 接口。
+- `Notification` 只匹配 `permission_prompt` 会漏掉一半的「等你」场景：智能体提问等回答是 `ask_user_question`，浏览器交互是 `browser_interaction`，文档审阅是 `document_review`。这几个都要一起匹配，否则你让用户确认时灯仍然是绿的。
 - `-o NUL` 必须加：`UserPromptSubmit` 的 stdout 会被当成附加上下文塞给模型，不屏蔽会污染对话。
 - 「设置 > Hooks」里的**运行方式**要选「本地自动运行」，沙箱会拦掉到 `127.0.0.1` 的请求。
 - 配置改完要重启 TRAE，hook 是在会话启动时加载的。
