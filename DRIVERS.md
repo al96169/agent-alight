@@ -32,12 +32,28 @@ alight.json          配置：用哪个驱动、哪个串口
 }
 ```
 
+一台机器上有多盏灯时，用列表，状态会同时发给每一盏：
+
+```json
+{
+  "transport": "driver",
+  "drivers": [
+    {"driver": "lamp-a"},
+    {"driver": "lamp-b", "serial_port": "COM6"}
+  ],
+  "serial_port": "auto",
+  "buzzer": false
+}
+```
+
 | 字段 | 说明 |
 |---|---|
-| `driver` | 对应 `drivers/<名字>.py` |
+| `driver` / `drivers` | 单个驱动名，或多个驱动的列表；后者可并存 |
 | `serial_port` | `auto` = 让驱动自己认领；也可写死 `COM4` |
 | `baud` | `0` = 用驱动里的 `DEFAULT_BAUD` |
 | `buzzer` | 默认 `false`（办公室静音），`demo` 模式会临时打开 |
+
+多盏灯并存的前提是 `probe()` 能分辨彼此。认不出来就在各自的配置里写死 `serial_port`。
 
 ---
 

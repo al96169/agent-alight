@@ -81,6 +81,12 @@ flowchart LR
 
 `drivers/` 默认被 `.gitignore` 排除，只有模板会进仓库——厂商协议和私有实现留在本地。
 
+一台机器插多盏灯时，把配置写成列表，状态会同时发给每一盏：
+
+```json
+"drivers": [{"driver": "lamp-a"}, {"driver": "lamp-b"}]
+```
+
 不知道怎么下手？[DRIVERS.md](DRIVERS.md) 是契约和验收清单，
 [DRIVER_PROMPT.md](DRIVER_PROMPT.md) 是一段可以直接丢给 AI 的提示词，让它把驱动写完并自测。
 

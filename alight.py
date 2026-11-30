@@ -38,7 +38,8 @@ CFG_PATH = os.path.join(BASE, "alight.json")
 DEFAULT_CFG = {
     "port": 7788,
     "transport": "driver",      # driver = 用 drivers/ 下的插件；none = 只跑软件灯
-    "driver": "",               # 插件名，对应 drivers/<名字>.py
+    "driver": "",               # 单个驱动，对应 drivers/<名字>.py
+    "drivers": [],              # 多盏灯时用列表：[{"driver": "a"}, {"driver": "b"}]
     "serial_port": "auto",      # auto = 让驱动自己认领；也可写死 COM4
     "baud": 0,                  # 0 = 用驱动自带的默认值
     "buzzer": False,            # 正常使用保持静音，演示模式会临时打开
@@ -377,10 +378,51 @@ class DriverTransport(Transport):
         self.drv, self.applied = None, None
 
 
+def driver_cfgs(cfg):
+    """支持一台机器上多盏灯：drivers 是列表时逐个实例化，driver 是字符串时只有一个。"""
+    items = cfg.get("drivers")
+    if isinstance(items, list) and items:
+        out = []
+        for it in items:
+            if isinstance(it, str):
+                it = {"driver": it}
+            merged = dict(cfg)
+            merged.update(it)
+            if it.get("serial_port"):
+                merged["serial_port"] = it["serial_port"]
+            out.append(merged)
+        return out
+    if cfg.get("driver"):
+        return [dict(cfg)]
+    return []
+
+
+class FanoutTransport(Transport):
+    """一个状态，多盏灯同时显示。每盏灯各自一条后台线程、各自认领串口。"""
+
+    def __init__(self, cfgs):
+        self.parts = [DriverTransport(c) for c in cfgs]
+
+    def send_layers(self, layers):
+        for p in self.parts:
+            p.send_layers(layers)
+
+    def send_event(self, ev):
+        for p in self.parts:
+            p.send_event(ev)
+
+    def heartbeat(self):
+        for p in self.parts:
+            p.heartbeat()
+
+
 def make_transport(cfg):
-    if cfg.get("transport") in ("driver", "serial") or cfg.get("driver"):
-        return DriverTransport(cfg)
-    return NullTransport()
+    cfgs = driver_cfgs(cfg)
+    if not cfgs:
+        return NullTransport()
+    if len(cfgs) == 1:
+        return DriverTransport(cfgs[0])
+    return FanoutTransport(cfgs)
 
 
 # ---------------------------------------------------------------- HTTP 服务
@@ -762,7 +804,7 @@ def _open_driver(cfg):
 def cmd_doctor(cfg):
     """看驱动、看串口、试着把灯点一下。"""
     print("配置：", json.dumps({k: cfg.get(k) for k in
-          ("driver", "serial_port", "baud")}, ensure_ascii=False))
+          ("driver", "drivers", "serial_port", "baud")}, ensure_ascii=False))
     names = list_drivers()
     print("已装驱动：", ", ".join(names) if names else "无（把 <名字>.py 放进 drivers/）")
     try:
@@ -777,32 +819,48 @@ def cmd_doctor(cfg):
     print("可用串口：")
     for p in ports:
         print("   %-6s %s  [%s]" % (p.device, p.description, p.hwid))
-    try:
-        drv, port = _open_driver(cfg)
-    except Exception as exc:
-        print("× 打不开：%s" % exc)
-        print("  常见原因：端口被别的程序占用、driver 名字写错、线只供电不传数据")
+    cfgs = driver_cfgs(cfg)
+    if not cfgs:
+        print("× 没配置任何驱动（alight.json 里填 driver 或 drivers）")
         return 1
-    try:
-        empty = {"green": False, "yellow": False, "red": False, "blue": False}
-        drv.apply(empty, force=True)
-        print("√ 已连上 %s，关灯指令已发出" % port)
-        print("  再执行 python alight.py lamp 依次点亮红/黄/绿")
-        return 0
-    except Exception as exc:
-        print("× %s 能打开但写入失败：%s" % (port, exc))
-        return 1
-    finally:
+    empty = {"green": False, "yellow": False, "red": False, "blue": False}
+    bad = 0
+    for c in cfgs:
+        name = c.get("driver")
         try:
-            drv.close()
-        except Exception:
-            pass
+            drv, port = _open_driver(c)
+        except Exception as exc:
+            print("× %s 打不开：%s" % (name, exc))
+            bad += 1
+            continue
+        try:
+            drv.apply(empty, force=True)
+            print("√ %s 已连上 %s，关灯指令已发出" % (name, port))
+        except Exception as exc:
+            print("× %s 在 %s 上写入失败：%s" % (name, port, exc))
+            bad += 1
+        finally:
+            try:
+                drv.close()
+            except Exception:
+                pass
+    if bad:
+        return 1
+    print("  再执行 python alight.py lamp 依次点亮红/黄/绿")
+    return 0
 
 
 def cmd_lamp(cfg, args):
-    """不启动悬浮窗，直接点灯验证硬件。"""
-    drv, port = _open_driver(cfg)
+    """不启动悬浮窗，直接点灯验证硬件（配了几盏就点几盏）。"""
     off = {"green": False, "yellow": False, "red": False, "blue": False}
+    opened = []
+    for c in driver_cfgs(cfg):
+        try:
+            opened.append(_open_driver(c))
+        except Exception as exc:
+            print("× %s 打不开：%s" % (c.get("driver"), exc))
+    if not opened:
+        return 1
     try:
         seq = args[1:] or ["red", "yellow", "green", "off"]
         for name in seq:
@@ -810,15 +868,20 @@ def cmd_lamp(cfg, args):
             if name in state:
                 state[name] = True
             print("→", name, flush=True)
-            drv.apply(state, force=True)
+            for drv, _port in opened:
+                drv.apply(state, force=True)
             time.sleep(1.2)
         return 0
     finally:
-        try:
-            drv.apply(off, force=True)
-        except Exception:
-            pass
-        drv.close()
+        for drv, _port in opened:
+            try:
+                drv.apply(off, force=True)
+            except Exception:
+                pass
+            try:
+                drv.close()
+            except Exception:
+                pass
 
 
 def run_cli(args):
