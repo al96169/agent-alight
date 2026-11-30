@@ -1,8 +1,6 @@
 {
   "port": 7788,
-  "transport": "modbus",
-  "serial_port": "COM4",
-  "baud": 9600,
-  "slave": 1,
-  "brightness": 0.6
+  "transport": "kundi",
+  "serial_port": "COM5",
+  "baud": 9600
 }
