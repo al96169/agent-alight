@@ -233,6 +233,7 @@ class SerialLampTransport(Transport):
     def _worker(self):
         backoff = 1.0
         next_try = 0.0
+        last_ok = 0.0
         while True:
             self.wake.wait(1.0)
             self.wake.clear()
@@ -247,27 +248,52 @@ class SerialLampTransport(Transport):
                     continue
                 backoff = 1.0
             try:
-                if want != self.sent:
+                # 设备不回话，只能靠「定期重发」发现掉线
+                if want != self.sent or time.time() - last_ok > 5:
+                    self.lamp.force_full()
                     self.lamp.set_layers(*want)
                     self.sent = want
+                    last_ok = time.time()
             except Exception as exc:
                 print("[alight] 灯写入失败：%s，稍后重连" % exc)
                 self._close()
                 next_try = time.time() + 2.0
 
     def _connect(self):
+        port = self._resolve_port()
+        if port is None:
+            print("[alight] 没找到报警灯的串口（%s 不在，也没扫到 CH34x）" % self.port)
+            return False
         try:
             from kundi_lamp import KundiLamp
-            lamp = KundiLamp(self.port, self.baud)
+            lamp = KundiLamp(port, self.baud)
         except ImportError:
             print("[alight] 缺少 pyserial：python -m pip install pyserial")
             return False
         except Exception as exc:
-            print("[alight] 打开 %s 失败：%s" % (self.port, exc))
+            print("[alight] 打开 %s 失败：%s" % (port, exc))
             return False
         self.lamp, self.sent = lamp, None
-        print("[alight] 已连接 %s @%d（昆迪三色灯）" % (self.port, self.baud))
+        print("[alight] 已连接 %s @%d（昆迪三色灯）" % (port, self.baud))
         return True
+
+    def _resolve_port(self):
+        """配置的串口不在时，自动找 CH34x 设备——重插后端口号变了也能恢复。"""
+        try:
+            import serial.tools.list_ports as lp
+            ports = list(lp.comports())
+        except ImportError:
+            return None
+        if any(p.device == self.port for p in ports):
+            return self.port
+        for p in ports:
+            hwid = (p.hwid or "").upper()
+            desc = (p.description or "").upper()
+            if "1A86" in hwid or "CH34" in desc:
+                print("[alight] %s 不在，自动改用 %s" % (self.port, p.device))
+                self.port = p.device
+                return p.device
+        return None
 
     def _close(self):
         if self.lamp is not None:

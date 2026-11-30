@@ -60,14 +60,18 @@ class KundiLamp:
         self.send(ADDR_ALL, OP_OFF)
         self._cur = (False, False, False)
 
+    def force_full(self):
+        """清掉缓存，下次 set_layers 会把三路状态整体重发一遍。"""
+        self._cur = None
+
     def set_layers(self, red, yellow, green):
-        """红/黄/绿三路独立。只对变化的通道发指令。"""
+        """红/黄/绿三路独立。只对变化的通道发指令；缓存为空时三路全发。"""
         want = (bool(red), bool(yellow), bool(green))
         if want == self._cur:
             return
-        cur = self._cur or (False, False, False)
+        prev = self._cur
         for i, addr in ((0, ADDR_RED), (1, ADDR_YELLOW), (2, ADDR_GREEN)):
-            if want[i] != cur[i]:
+            if prev is None or want[i] != prev[i]:
                 self.send(addr, OP_ON if want[i] else OP_OFF)
         self._cur = want
 
