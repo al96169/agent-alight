@@ -37,9 +37,11 @@ VERSION = "0.2.0"
 CFG_PATH = os.path.join(BASE, "alight.json")
 DEFAULT_CFG = {
     "port": 7788,
-    "transport": "none",        # none | kundi
-    "serial_port": "COM5",      # 报警灯的 USB 串口
-    "baud": 9600,
+    "transport": "driver",      # driver = 用 drivers/ 下的插件；none = 只跑软件灯
+    "driver": "",               # 插件名，对应 drivers/<名字>.py
+    "serial_port": "auto",      # auto = 让驱动自己认领；也可写死 COM4
+    "baud": 0,                  # 0 = 用驱动自带的默认值
+    "buzzer": False,            # 正常使用保持静音，演示模式会临时打开
 }
 
 S_IDLE, S_WORK, S_WAIT, S_STUCK, S_ERR = "idle", "working", "waiting", "stuck", "error"
@@ -198,19 +200,62 @@ class NullTransport(Transport):
     """没有硬件时占位：灯语只在悬浮窗里跑。"""
 
 
-class SerialLampTransport(Transport):
-    """昆迪三色报警灯：4 字节协议，红/黄/绿三路独立、只写不读。
+DRIVER_DIR = os.path.join(BASE, "drivers")
 
-    串口 I/O 放后台线程，GUI 只改目标状态，不会卡界面。
-    设备没有应答，所以用「定期重发」代替心跳：灯被拔过/掉电重启后能自己恢复。
+
+class DriverAPI:
+    """给驱动用的小工具，避免每个驱动重复实现灯语逻辑。"""
+
+    def reduce(self, state):
+        """多层归并成一色：阻塞 > 离线 > 待确认 > 在跑。"""
+        for name in ("red", "blue", "yellow", "green"):
+            if state.get(name):
+                return name
+        return None
+
+    def log(self, msg):
+        print("[driver] " + str(msg))
+
+
+def list_drivers():
+    if not os.path.isdir(DRIVER_DIR):
+        return []
+    return sorted(f[:-3] for f in os.listdir(DRIVER_DIR)
+                  if f.endswith(".py") and not f.startswith("_"))
+
+
+def load_driver(name):
+    """从 drivers/<name>.py 加载插件，不安装、不改包。"""
+    import importlib.util
+    path = os.path.join(DRIVER_DIR, name + ".py")
+    if not os.path.isfile(path):
+        raise RuntimeError("找不到 drivers/%s.py（已有：%s）"
+                           % (name, ", ".join(list_drivers()) or "无"))
+    spec = importlib.util.spec_from_file_location("alight_driver_" + name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if not hasattr(mod, "Driver"):
+        raise RuntimeError("驱动 %s 没有定义 Driver 类" % name)
+    return mod
+
+
+class DriverTransport(Transport):
+    """核心只认「哪几层该亮」，具体协议全部交给 drivers/ 下的插件。
+
+    换灯 = 换一个插件文件；核心里没有任何厂商的名字。
     """
 
     def __init__(self, cfg):
-        self.port = cfg.get("serial_port", "COM5")
-        self.baud = int(cfg.get("baud", 9600))
-        self.lamp = None
-        self.want = None
-        self.sent = None
+        self.cfg = cfg
+        self.driver_name = (cfg.get("driver") or "").strip()
+        self.port = cfg.get("serial_port") or "auto"
+        self.baud = cfg.get("baud") or None
+        self.buzzer_on = bool(cfg.get("buzzer", False))
+        self.api = DriverAPI()
+        self.mod = None
+        self.drv = None
+        self.want = {"green": False, "yellow": False, "red": False, "blue": False}
+        self.applied = None
         self.wake = threading.Event()
         self.lock = threading.Lock()
         threading.Thread(target=self._worker, daemon=True).start()
@@ -218,13 +263,24 @@ class SerialLampTransport(Transport):
     # -- GUI 线程只写目标状态 ------------------------------------------
     def send_layers(self, layers):
         # 渲染层传进来的是 (绿, 黄, 红, 蓝) 四元组
-        target = (bool(layers[2]), bool(layers[1]), bool(layers[0]))
         with self.lock:
-            self.want = target
+            self.want = {"green": bool(layers[0]), "yellow": bool(layers[1]),
+                         "red": bool(layers[2]), "blue": bool(layers[3])}
         self.wake.set()
 
     def send_event(self, ev):
-        pass                       # 闪烁由渲染层切成亮/灭，不用设备自带闪烁
+        if self.buzzer_on and ev[0] in (1, 2):      # 演示模式才响
+            threading.Thread(target=self._beep, daemon=True,
+                             args=(3 if ev[0] == 2 else 1,)).start()
+
+    def _beep(self, times):
+        drv = self.drv
+        if drv is None or not hasattr(drv, "beep"):
+            return
+        try:
+            drv.beep(times)
+        except Exception as exc:
+            print("[alight] 蜂鸣异常：%s" % exc)
 
     def heartbeat(self):
         self.wake.set()
@@ -240,19 +296,18 @@ class SerialLampTransport(Transport):
             if time.time() < next_try:
                 continue
             with self.lock:
-                want = self.want
-            if self.lamp is None:
+                want = dict(self.want)
+            if self.drv is None:
                 if not self._connect():
                     next_try = time.time() + backoff
                     backoff = min(backoff * 2, 30.0)
                     continue
                 backoff = 1.0
             try:
-                # 设备不回话，只能靠「定期重发」发现掉线
-                if want != self.sent or time.time() - last_ok > 5:
-                    self.lamp.force_full()
-                    self.lamp.set_layers(*want)
-                    self.sent = want
+                force = time.time() - last_ok > 5   # 定期重发，才能发现掉线
+                if want != self.applied or force:
+                    self.drv.apply(want, force=force)
+                    self.applied = want
                     last_ok = time.time()
             except Exception as exc:
                 print("[alight] 灯写入失败：%s，稍后重连" % exc)
@@ -260,53 +315,71 @@ class SerialLampTransport(Transport):
                 next_try = time.time() + 2.0
 
     def _connect(self):
-        port = self._resolve_port()
-        if port is None:
-            print("[alight] 没找到报警灯的串口（%s 不在，也没扫到 CH34x）" % self.port)
+        if not self.driver_name:
+            print("[alight] 没配置 driver，只跑软件灯（drivers/ 下已有：%s）"
+                  % (", ".join(list_drivers()) or "无"))
             return False
         try:
-            from kundi_lamp import KundiLamp
-            lamp = KundiLamp(port, self.baud)
-        except ImportError:
-            print("[alight] 缺少 pyserial：python -m pip install pyserial")
+            self.mod = load_driver(self.driver_name)
+        except Exception as exc:
+            print("[alight] 加载驱动失败：%s" % exc)
             return False
+        port = self._resolve_port()
+        if port is None:
+            print("[alight] 没找到 %s 能用的串口" % self.driver_name)
+            return False
+        cfg = dict(self.cfg)
+        cfg["serial_port"] = port
+        if self.baud:
+            cfg["baud"] = self.baud
+        try:
+            drv = self.mod.Driver(self.api, cfg)
+            drv.open()
         except Exception as exc:
             print("[alight] 打开 %s 失败：%s" % (port, exc))
             return False
-        self.lamp, self.sent = lamp, None
-        print("[alight] 已连接 %s @%d（昆迪三色灯）" % (port, self.baud))
+        self.drv, self.applied, self.port = drv, None, port
+        print("[alight] 已连接 %s（驱动 %s）" % (port, self.driver_name))
         return True
 
     def _resolve_port(self):
-        """配置的串口不在时，自动找 CH34x 设备——重插后端口号变了也能恢复。"""
+        """端口写 auto 时，用驱动自己的 probe 去认领；认不出就不猜。"""
         try:
             import serial.tools.list_ports as lp
-            ports = list(lp.comports())
         except ImportError:
+            print("[alight] 缺少 pyserial：python -m pip install pyserial")
             return None
-        if any(p.device == self.port for p in ports):
-            return self.port
-        for p in ports:
-            hwid = (p.hwid or "").upper()
-            desc = (p.description or "").upper()
-            if "1A86" in hwid or "CH34" in desc:
-                print("[alight] %s 不在，自动改用 %s" % (self.port, p.device))
-                self.port = p.device
-                return p.device
+        ports = [p.device for p in lp.comports()]
+        if self.port and self.port.lower() != "auto":
+            if self.port in ports:
+                return self.port
+            print("[alight] %s 不在，开始自动查找" % self.port)
+        baud = self.baud or getattr(self.mod, "DEFAULT_BAUD", 9600)
+        probe = getattr(self.mod, "probe", None)
+        if probe is None:
+            print("[alight] 驱动 %s 没有 probe()，请在配置里写具体串口" % self.driver_name)
+            return None
+        for dev in ports:
+            try:
+                if probe(dev, baud):
+                    print("[alight] 自动选中 %s" % dev)
+                    return dev
+            except Exception:
+                pass
         return None
 
     def _close(self):
-        if self.lamp is not None:
+        if self.drv is not None:
             try:
-                self.lamp.close()
+                self.drv.close()
             except Exception:
                 pass
-        self.lamp, self.sent = None, None
+        self.drv, self.applied = None, None
 
 
 def make_transport(cfg):
-    if cfg.get("transport") in ("kundi", "serial"):
-        return SerialLampTransport(cfg)
+    if cfg.get("transport") in ("driver", "serial") or cfg.get("driver"):
+        return DriverTransport(cfg)
     return NullTransport()
 
 
@@ -655,10 +728,43 @@ def _api(cfg, path, body=None, timeout=2):
             return {"err": "http_%d" % exc.code}
 
 
+def _open_driver(cfg):
+    """按配置加载驱动并打开设备，返回 (drv, port)。"""
+    name = (cfg.get("driver") or "").strip()
+    if not name:
+        raise RuntimeError("alight.json 里没填 driver（drivers/ 下已有：%s）"
+                           % (", ".join(list_drivers()) or "无"))
+    mod = load_driver(name)
+    api = DriverAPI()
+    d = dict(cfg)
+    port = (cfg.get("serial_port") or "auto")
+    if port.lower() == "auto":
+        baud = cfg.get("baud") or getattr(mod, "DEFAULT_BAUD", 9600)
+        probe = getattr(mod, "probe", None)
+        port = None
+        if probe:
+            import serial.tools.list_ports as lp
+            for p in lp.comports():
+                try:
+                    if probe(p.device, baud):
+                        port = p.device
+                        break
+                except Exception:
+                    pass
+        if not port:
+            raise RuntimeError("没找到 %s 能用的串口" % name)
+    d["serial_port"] = port
+    drv = mod.Driver(api, d)
+    drv.open()
+    return drv, port
+
+
 def cmd_doctor(cfg):
-    """检查串口能不能开、能不能把指令发下去。"""
+    """看驱动、看串口、试着把灯点一下。"""
     print("配置：", json.dumps({k: cfg.get(k) for k in
-          ("transport", "serial_port", "baud")}, ensure_ascii=False))
+          ("driver", "serial_port", "baud")}, ensure_ascii=False))
+    names = list_drivers()
+    print("已装驱动：", ", ".join(names) if names else "无（把 <名字>.py 放进 drivers/）")
     try:
         import serial.tools.list_ports as lp
     except ImportError:
@@ -671,67 +777,48 @@ def cmd_doctor(cfg):
     print("可用串口：")
     for p in ports:
         print("   %-6s %s  [%s]" % (p.device, p.description, p.hwid))
-    port = cfg.get("serial_port")
-    if port not in [p.device for p in ports]:
-        print("× 配置里的 %s 不存在，改 alight.json 的 serial_port" % port)
-        return 1
     try:
-        from kundi_lamp import KundiLamp
-        lamp = KundiLamp(port, int(cfg.get("baud", 9600)))
+        drv, port = _open_driver(cfg)
     except Exception as exc:
-        print("× 打不开 %s：%s" % (port, exc))
-        print("  串口被别的程序占用（如调试软件）？关掉后重试")
+        print("× 打不开：%s" % exc)
+        print("  常见原因：端口被别的程序占用、driver 名字写错、线只供电不传数据")
         return 1
     try:
-        lamp.off()
-        print("√ %s 已打开，关闭指令已发出" % port)
-        print("  注意：这套协议只写不读，设备不会应答，只能看灯确认")
+        empty = {"green": False, "yellow": False, "red": False, "blue": False}
+        drv.apply(empty, force=True)
+        print("√ 已连上 %s，关灯指令已发出" % port)
         print("  再执行 python alight.py lamp 依次点亮红/黄/绿")
         return 0
+    except Exception as exc:
+        print("× %s 能打开但写入失败：%s" % (port, exc))
+        return 1
     finally:
-        lamp.close()
+        try:
+            drv.close()
+        except Exception:
+            pass
 
 
 def cmd_lamp(cfg, args):
     """不启动悬浮窗，直接点灯验证硬件。"""
-    from kundi_lamp import KundiLamp
-    lamp = KundiLamp(cfg.get("serial_port", "COM5"), int(cfg.get("baud", 9600)))
+    drv, port = _open_driver(cfg)
+    off = {"green": False, "yellow": False, "red": False, "blue": False}
     try:
         seq = args[1:] or ["red", "yellow", "green", "off"]
-        if seq == ["test"]:
-            lamp.selftest()
-            print("自检完成")
-            return 0
-        if seq == ["probe"]:
-            # 波特率未知时，逐个试，盯住灯看哪一档会亮
-            lamp.close()
-            for baud in (9600, 115200, 19200, 38400, 57600, 4800):
-                print("试 %d ..." % baud, flush=True)
-                try:
-                    t = KundiLamp(cfg.get("serial_port", "COM5"), baud)
-                except Exception as exc:
-                    print("  打不开:", exc)
-                    continue
-                try:
-                    t.set_color("red")
-                    time.sleep(1.5)
-                    t.set_color("off")
-                finally:
-                    t.close()
-            print("扫完了：哪一个波特率下红灯亮，就把 alight.json 的 baud 改成它")
-            return 0
-        if seq[0] == "raw" and len(seq) > 1:
-            data = bytes.fromhex("".join(seq[1:]))
-            lamp.raw(data)
-            print("已发送:", data.hex(" ").upper())
-            return 0
         for name in seq:
+            state = dict(off)
+            if name in state:
+                state[name] = True
             print("→", name, flush=True)
-            lamp.set_color(name)
-            time.sleep(1.0)
+            drv.apply(state, force=True)
+            time.sleep(1.2)
         return 0
     finally:
-        lamp.close()
+        try:
+            drv.apply(off, force=True)
+        except Exception:
+            pass
+        drv.close()
 
 
 def run_cli(args):
@@ -789,23 +876,39 @@ def run_cli(args):
 # ---------------------------------------------------------------- demo
 
 def demo_loop(reg):
-    time.sleep(1.2)
+    """演示用：一轮完整的灯语叙事，配合录像。"""
+    time.sleep(1.0)
+    _, agents, _ = reg.snapshot()
+    for a in agents:                                 # 先把之前残留的状态清掉
+        reg.report(a["id"], S_IDLE, name=a.get("name"))
+    time.sleep(1.5)
     while True:
-        reg.report("trae", S_WORK, name="TRAE")
-        time.sleep(3.0)
-        reg.report("codex", S_WAIT, name="CODEX")
-        time.sleep(3.0)
-        reg.report("codex", S_IDLE)
-        time.sleep(3.0)
-        reg.report("trae", S_ERR)
-        time.sleep(3.0)
-        reg.report("trae", S_WORK)
-        time.sleep(3.0)
-        reg.report("trae", S_IDLE)
+        for a in ("TRAE", "CODEX"):
+            reg.report(a, S_IDLE, name=a)
+        time.sleep(2.0)                              # 全灭：空闲
+
+        reg.report("TRAE", S_WORK, name="TRAE")      # 绿常亮 + 绿闪 3
+        time.sleep(4.0)
+
+        reg.report("CODEX", S_WAIT, name="CODEX")    # 黄常亮 + 黄闪 3 + 提示音
+        time.sleep(4.0)
+
+        reg.report("TRAE", S_ERR)                    # 红常亮 + 红闪 3 + 警报
         time.sleep(5.0)
+
+        reg.report("TRAE", S_WORK)                   # 红灭，绿保持
+        time.sleep(3.5)
+
+        reg.report("CODEX", S_IDLE)                  # 黄灭，绿保持
+        time.sleep(3.0)
+
+        reg.report("TRAE", S_IDLE)                   # 全灭 + 绿闪 5（完成）
+        time.sleep(3.5)
 
 
 def run_gui(cfg, demo=False):
+    if demo:
+        cfg["buzzer"] = True          # 演示模式才响，正常运行时静音
     start_http(cfg["port"])                 # 先占端口，避免双开
     root = tk.Tk()
     root.title("alight")

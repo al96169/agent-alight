@@ -1,6 +1,8 @@
 {
   "port": 7788,
-  "transport": "kundi",
-  "serial_port": "COM5",
-  "baud": 9600
+  "transport": "driver",
+  "driver": "example",
+  "serial_port": "auto",
+  "baud": 0,
+  "buzzer": false
 }

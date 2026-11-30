@@ -6,3 +6,7 @@ alight.json
 .idea/
 .vscode/
 hardware/
+
+# 厂商驱动是本地的，不进仓库；只保留模板
+drivers/*
+!drivers/example.py
