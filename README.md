@@ -2,8 +2,8 @@
 
 给电脑上同时跑着的多个 AI Agent 配一盏物理状态灯。三层塔灯、360° 可视、全程静音。
 
-> 当前是 **v0.1 软件验证版**：灯语、多 Agent 聚合、事件模型已完整实现，先用桌面悬浮窗跑；
-> 硬件（USB 串口三色灯）的适配层已预留，协议确定后只改一处编码即可。
+> 当前 **v0.2**：灯语、多 Agent 聚合、事件模型完整实现；硬件走 `drivers/` 插件，
+> 已实测两款完全不同的三色灯（4 字节自定义帧 / Modbus RTU），可以同时插在一台机器上。
 
 ![preview](preview.png)
 
@@ -134,6 +134,8 @@ cd agent-alight
 python alight.py
 ```
 
+Windows 也可以直接双击包里的 `启动.bat`（会先检查 Python 是否装好）。
+
 窗口出现在屏幕右下角。另开一个终端上报状态：
 
 ```bash
@@ -146,6 +148,9 @@ python alight.py status                      # 查看所有 Agent
 ```
 
 窗口交互：拖动移动、右键菜单（静音 / 自检 / 状态 / 退出）、双击看详情、`ESC` 退出。
+
+退出时会自动把灯全灭。如果进程被强杀（任务管理器、`Stop-Process`），灯会停在最后一个状态，
+用 `python alight.py off` 手动灭一次即可。
 
 演示全部灯语：
 
@@ -176,14 +181,14 @@ python alight.py                           # 正常启动，灯跟着状态变
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | POST | `/emit` | 语义事件 `{"agent","event","session"?}` |
+| GET | `/emit?agent=&event=` | 同上，给 shell hook 用，一行 `curl` 即可 |
 | POST | `/report` | 直接上报状态 `{"id","state","ttl"}` |
 | POST | `/mute` | `{"on": true}` |
 | POST | `/selftest` | 触发一次自检 |
 | GET | `/status` | 当前分层状态与所有 Agent |
 
 ```bash
-curl -s --max-time 1 -X POST http://127.0.0.1:7788/emit \
-  -d "{\"agent\":\"mybot\",\"event\":\"turn.start\"}"
+curl -s --max-time 1 "http://127.0.0.1:7788/emit?agent=mybot&event=turn.start"
 ```
 
 ## 接入你的 Agent

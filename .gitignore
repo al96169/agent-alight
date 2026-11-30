@@ -2,10 +2,12 @@ __pycache__/
 *.pyc
 *.pyo
 alight.json
+alight.log
 .venv/
 .idea/
 .vscode/
 hardware/
+dist/
 
 # 厂商驱动是本地的，不进仓库；只保留模板
 drivers/*

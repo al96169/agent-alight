@@ -15,6 +15,7 @@ alight - Agent 状态灯 v2（悬浮窗验证版）
     python alight.py doctor               诊断硬件（串口/站号/在线）
     python alight.py lamp [颜色...]        直接点灯（red/yellow/green/off/test）
     python alight.py lamp raw A0 03 01 A4  直接发原始字节（查协议用）
+    python alight.py off                  强制全灭（被强杀后灯还亮着时用）
 
 灯语 v2：
     layers = 持续态（哪几层亮）    ev = 瞬时事件（某层闪 N 下，不改变持续态）
@@ -30,6 +31,7 @@ import tkinter as tk
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -196,6 +198,9 @@ class Transport:
     def heartbeat(self):
         pass
 
+    def shutdown(self):
+        """退出前收尾：把灯全灭并关串口，别让灯停在最后一个状态。"""
+
 
 class NullTransport(Transport):
     """没有硬件时占位：灯语只在悬浮窗里跑。"""
@@ -259,7 +264,9 @@ class DriverTransport(Transport):
         self.applied = None
         self.wake = threading.Event()
         self.lock = threading.Lock()
-        threading.Thread(target=self._worker, daemon=True).start()
+        self._stopping = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
 
     # -- GUI 线程只写目标状态 ------------------------------------------
     def send_layers(self, layers):
@@ -294,6 +301,8 @@ class DriverTransport(Transport):
         while True:
             self.wake.wait(1.0)
             self.wake.clear()
+            if self._stopping:
+                return
             if time.time() < next_try:
                 continue
             with self.lock:
@@ -377,6 +386,28 @@ class DriverTransport(Transport):
                 pass
         self.drv, self.applied = None, None
 
+    def shutdown(self):
+        """全灭 + 关串口。只写型设备（如昆迪）不会自己复位，必须显式发一次全灭。"""
+        self._stopping = True
+        self.wake.set()
+        if self._thread.is_alive():
+            self._thread.join(2.0)          # 让后台线程把手上的这一帧写完
+        with self.lock:
+            drv, self.drv, self.applied = self.drv, None, None
+            self.want = {"green": False, "yellow": False, "red": False, "blue": False}
+        if drv is None:
+            return
+        try:
+            drv.apply({"green": False, "yellow": False, "red": False,
+                       "blue": False}, force=True)
+            print("[alight] 退出前已关灯")
+        except Exception as exc:
+            print("[alight] 关灯失败：%s" % exc)
+        try:
+            drv.close()
+        except Exception:
+            pass
+
 
 def driver_cfgs(cfg):
     """支持一台机器上多盏灯：drivers 是列表时逐个实例化，driver 是字符串时只有一个。"""
@@ -415,6 +446,10 @@ class FanoutTransport(Transport):
         for p in self.parts:
             p.heartbeat()
 
+    def shutdown(self):
+        for p in self.parts:
+            p.shutdown()
+
 
 def make_transport(cfg):
     cfgs = driver_cfgs(cfg)
@@ -448,11 +483,32 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _emit(self, agent, ev, sid="", ttl=90):
+        if ev in IGNORED_EVENTS:
+            self._json(200, {"ok": True, "ignored": ev,
+                             "note": "non-blocking error, light unchanged"})
+            return
+        state = EVENT_MAP.get(ev)
+        if state is None:
+            self._json(400, {"err": "unknown_event", "event": ev})
+            return
+        aid = "%s#%s" % (agent, sid) if sid else agent
+        REG.report(aid, state, ttl=ttl, name=agent, event=ev)
+        self._json(200, {"ok": True, "state": state})
+
     def do_GET(self):
-        if self.path.startswith("/status"):
+        path, _, query = self.path.partition("?")
+        if path.startswith("/status"):
             layers, agents, mute = REG.snapshot()
             self._json(200, {"version": VERSION, "layers": layers,
                              "agents": agents, "mute": mute})
+        elif path.startswith("/emit"):
+            # 给 shell hook 用：curl "…/emit?agent=TRAE&event=turn.start"
+            q = parse_qs(query)
+            self._emit((q.get("agent") or ["agent"])[0],
+                       (q.get("event") or [""])[0],
+                       (q.get("session") or [""])[0],
+                       int((q.get("ttl") or [90])[0]))
         else:
             self._json(404, {"err": "not_found"})
 
@@ -470,20 +526,8 @@ class Handler(BaseHTTPRequestHandler):
             REG.push_event(body.get("ch", 0), body.get("n", 3), body.get("on", 250), body.get("off", 250))
             self._json(200, {"ok": True})
         elif self.path.startswith("/emit"):
-            agent = body.get("agent", "agent")
-            ev = body.get("event", "")
-            if ev in IGNORED_EVENTS:
-                self._json(200, {"ok": True, "ignored": ev,
-                                 "note": "non-blocking error, light unchanged"})
-                return
-            state = EVENT_MAP.get(ev)
-            if state is None:
-                self._json(400, {"err": "unknown_event", "event": ev})
-                return
-            sid = body.get("session") or ""
-            aid = "%s#%s" % (agent, sid) if sid else agent
-            REG.report(aid, state, ttl=body.get("ttl", 90), name=agent, event=ev)
-            self._json(200, {"ok": True, "state": state})
+            self._emit(body.get("agent", "agent"), body.get("event", ""),
+                       body.get("session") or "", body.get("ttl", 90))
         elif self.path.startswith("/mute"):
             REG.set_mute(body.get("on", True))
             self._json(200, {"ok": True})
@@ -884,6 +928,32 @@ def cmd_lamp(cfg, args):
                 pass
 
 
+def cmd_off(cfg):
+    """强制全灭。进程被强杀（进程管理器、Stop-ScheduledTask）时灯会停在最后状态，用它兜底。"""
+    off = {"green": False, "yellow": False, "red": False, "blue": False}
+    bad = 0
+    for c in driver_cfgs(cfg):
+        name = c.get("driver")
+        try:
+            drv, port = _open_driver(c)
+        except Exception as exc:
+            print("× %s 打不开：%s" % (name, exc))
+            bad += 1
+            continue
+        try:
+            drv.apply(off, force=True)
+            print("√ %s 已关灯（%s）" % (name, port))
+        except Exception as exc:
+            print("× %s 关灯失败：%s" % (name, exc))
+            bad += 1
+        finally:
+            try:
+                drv.close()
+            except Exception:
+                pass
+    return 1 if bad else 0
+
+
 def run_cli(args):
     cfg = load_cfg()
     cmd = args[0]
@@ -894,6 +964,12 @@ def run_cli(args):
             sys.exit(cmd_lamp(cfg, args))
         except Exception as exc:
             print("× 点灯失败：", exc)
+            sys.exit(1)
+    if cmd == "off":
+        try:
+            sys.exit(cmd_off(cfg))
+        except Exception as exc:
+            print("× 关灯失败：", exc)
             sys.exit(1)
     try:
         if cmd == "report" and len(args) >= 3:
@@ -983,11 +1059,18 @@ def run_gui(cfg, demo=False):
         root.mainloop()
     except KeyboardInterrupt:
         pass
+    finally:
+        REG.transport.shutdown()      # 关窗/Ctrl+C 都要把灯灭掉，灯不会自己复位
 
 
 def main():
+    # pythonw 下没有控制台，stdout 为 None，print 会崩；改为写日志文件
+    if sys.stdout is None or sys.stderr is None:
+        log = open(os.path.join(BASE, "alight.log"), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or log
+        sys.stderr = sys.stderr or log
     try:
-        sys.stdout.reconfigure(line_buffering=True)   # 重定向到文件时也能及时看到日志
+        sys.stdout.reconfigure(line_buffering=True)
     except Exception:
         pass
     args = sys.argv[1:]

@@ -184,6 +184,7 @@ function emit(agent, event, session = "") {
 | Harness | 配置 | 接入点 |
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` | `hooks`：`SessionStart` / `PreToolUse` / `Notification` / `Stop` / `SessionEnd` |
+| TRAE | `%userprofile%/.trae-cn/hooks.json` | `hooks`：`UserPromptSubmit` / `PreToolUse` / `Notification` / `Stop`（注意是 `hooks.json`，不是 `settings.json`） |
 | Codex CLI | `~/.codex/config.toml` | `notify = [...]`（仅整轮完成） |
 | Gemini CLI | `~/.gemini/settings.json` | `hooks`（BeforeTool / AfterTool 等） |
 | Cline / Roo Code | 扩展设置 | MCP server |
@@ -218,6 +219,44 @@ function emit(agent, event, session = "") {
 - hook 里**只做一件事**：发事件。不要在里面做判断、读大文件、解析整个 payload。
 - 加 `|| true` / `; exit 0`，保证 hook 永远返回成功。
 - Windows 上用 `alight.cmd`，避免路径和空格问题。
+
+TRAE 的实测配置（`%userprofile%/.trae-cn/hooks.json`，全局生效）：
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command",
+        "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=turn.start\"" } ] }
+    ],
+    "PreToolUse": [
+      { "hooks": [ { "type": "command",
+        "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=tool.before\"" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command",
+        "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=turn.end\"" } ] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt",
+        "hooks": [ { "type": "command",
+          "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=permission\"" } ] },
+      { "matcher": "idle_prompt",
+        "hooks": [ { "type": "command",
+          "command": "curl.exe -s -o NUL -m 1 \"http://127.0.0.1:7788/emit?agent=TRAE&event=turn.end\"" } ] }
+    ]
+  }
+}
+```
+
+几条踩过的坑：
+
+- TRAE 的 hook 在 Windows 上跑在 PowerShell 里，POST 的 JSON body 转义极易出错（会被拆成 `{agent:TRAE}`），所以用 GET 接口。
+- `-o NUL` 必须加：`UserPromptSubmit` 的 stdout 会被当成附加上下文塞给模型，不屏蔽会污染对话。
+- 「设置 > Hooks」里的**运行方式**要选「本地自动运行」，沙箱会拦掉到 `127.0.0.1` 的请求。
+- 配置改完要重启 TRAE，hook 是在会话启动时加载的。
+- `PreToolUse` 每次工具调用都会触发，约 200ms 开销。嫌慢可以删掉这一段，代价是「用户点了允许之后黄灯要等整轮结束才灭」。
 
 ### 4.4 被动探测（没有 hooks 时）
 
