@@ -89,11 +89,18 @@ class KiraLamp:
             pass
 
     def _transact(self, body, expect=8):
+        sent = frame(self.slave, body)
         self.ser.reset_input_buffer()
-        self.ser.write(frame(self.slave, body))
+        self.ser.write(sent)
         resp = self.ser.read(expect)
+        # 有些 USB-485 适配器会把发送内容回显到接收端，先排空回声再读应答
+        if resp and sent.startswith(resp):
+            rest = len(sent) - len(resp)
+            if rest > 0:
+                self.ser.read(rest)
+            resp = self.ser.read(expect)
         if len(resp) < 4:
-            raise LampError("无应答（%d 字节）" % len(resp))
+            raise LampError("无应答（%d 字节），检查灯的接线与供电" % len(resp))
         if crc16(resp[:-2]) != bytes(resp[-2:]):
             raise LampError("CRC 校验失败: " + resp.hex(" "))
         if resp[0] != self.slave:

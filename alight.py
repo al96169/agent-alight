@@ -685,7 +685,7 @@ def cmd_doctor(cfg):
         print("× 配置里的 %s 不存在，改 alight.json 的 serial_port" % port)
         return 1
     try:
-        from kiradana_lamp import KiraLamp
+        from kiradana_lamp import KiraLamp, LampError
         lamp = KiraLamp(port, int(cfg.get("baud", 9600)), int(cfg.get("slave", 1)),
                         float(cfg.get("brightness", 0.6)))
     except Exception as exc:
@@ -693,7 +693,13 @@ def cmd_doctor(cfg):
         print("  常见原因：串口被别的程序占用；USB 线只有供电；驱动未就绪（可重插）")
         return 1
     try:
-        if not lamp.ping():
+        try:
+            online = lamp.ping()
+        except LampError as exc:
+            print("× %s 能打开，但灯没有应答：%s" % (port, exc))
+            print("  检查：灯的供电是否接上、A/B 线序、站号与波特率")
+            return 1
+        if not online:
             print("× %s 能打开但没有应答（在位标识不是 0xA5A5）" % port)
             print("  检查：站号/波特率是否被改过、A/B 线序、灯是否真实上电")
             return 1
